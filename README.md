@@ -79,13 +79,9 @@ vertex and the root.
 }
 ```
 
-Here `graph.lbl[3].simplex` is `[1, 2, 3]`, so `perm` gives the ordered
-inequalities `[1, 3, 2]`. The other simplex at this vertex uses the second
-vector (`sep_indices[0] = 1`, with zero-based indices).
-`sep_normal_sets[j]` lists the global indices of the inequalities active at
-the root whose normals have nonpositive dot product with `sep_vectors[j]`,
-in increasing order. For example, with `--k0 1` the active indices are
-`[0, 1, 4, 5]` and `sep_normal_sets[1]` is `[0, 1, 4]`.
+Each simplex is expressed using local indices into the corresponding
+`incident` list.
+
 
 ## Binary certificate format
 
