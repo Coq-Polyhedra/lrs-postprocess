@@ -1,14 +1,14 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use anyhow::{anyhow, bail, Context, Result};
-use rug::{Complete, Integer};
+use rug::{ops::DivRounding, Complete, Integer};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufRead, BufReader};
 
-use crate::certificate::{FullDimCertificate, GraphLabel, Inequality, Root, SimplexGraph, VertexCoords, VertexItem};
-use crate::numerics::{invert_matrix, parse_q, Q};
+use crate::certificate::{GraphLabel, Inequality, Root, SimplexGraph, VertexCoords, VertexItem};
+use crate::numerics::{parse_q, Q};
 
 #[derive(Debug, Clone)]
 pub struct HRep {
@@ -976,12 +976,6 @@ pub fn choose_default_k0(items: &[VertexItem], graph: &SimplexGraph) -> Result<u
         .ok_or_else(|| anyhow!("cannot choose k0: no vertex item owns a simplex"))
 }
 
-
-
-fn q_from_integer(x: &Integer) -> Q {
-    Q::from(x.clone())
-}
-
 fn dot_integer(a: &[Integer], x: &[Integer]) -> Integer {
     let mut result = Integer::new();
     for (ai, xi) in a.iter().zip(x) {
@@ -990,488 +984,123 @@ fn dot_integer(a: &[Integer], x: &[Integer]) -> Integer {
     result
 }
 
-fn clear_q_vec_to_integers(xs: &[Q]) -> Vec<Integer> {
-    let lcm = xs
-        .iter()
-        .fold(Integer::from(1), |acc, x| acc.lcm_ref(x.denom()).complete());
-
-    xs.iter()
-        .map(|x| {
-            let mut value = x.numer().clone();
-            value *= (&lcm / x.denom()).complete();
-            value
-        })
-        .collect()
-}
-
-fn integer_inequality_coefficients(h: &HRep) -> Result<Vec<Vec<Integer>>> {
-    h.a.iter()
-        .zip(&h.b)
-        .enumerate()
-        .map(|(i, (a, b))| {
-            integer_inequality_from_q_row(a, b)
-                .map(|inequality| inequality.a)
-                .with_context(|| format!("failed to clear denominators of inequality {i}"))
-        })
-        .collect()
-}
-
-fn root_integer_basis_vectors(a_int: &[Vec<Integer>], rows: &[usize], d: usize) -> Result<Vec<Vec<Integer>>> {
-    let mut root_matrix = vec![vec![Q::new(); d]; d];
-
-    for (r, &row_id) in rows.iter().enumerate() {
-        for c in 0..d {
-            root_matrix[r][c] = q_from_integer(&a_int[row_id][c]);
+fn make_primitive(vector: &mut [Integer]) {
+    let gcd = vector.iter().fold(Integer::new(), |g, x| g.gcd(x));
+    if gcd > 1 {
+        for x in vector {
+            *x /= &gcd;
         }
     }
-
-    let inv = invert_matrix(&root_matrix).context("root integer basis matrix is singular")?;
-
-    let mut basis = Vec::with_capacity(d);
-    for j in 0..d {
-        let col = (0..d).map(|r| inv[r][j].clone()).collect::<Vec<_>>();
-        let f_j = clear_q_vec_to_integers(&col);
-        basis.push(f_j);
-    }
-
-    Ok(basis)
 }
 
-fn build_root_m_matrix(a_int: &[Vec<Integer>], incident: &[usize], basis: &[Vec<Integer>]) -> Vec<Vec<Integer>> {
-    incident
-        .iter()
-        .map(|&row_id| {
-            basis
+/// Use the root vertex flag in reverse witness order. Each h_j is a positive
+/// multiple of v* - w_j and is nonnegative on every incident normal. The
+/// common zeros of successive h_j cut out a complete flag of normal faces.
+/// A ray is in layer j when h_j is the first form positive on it.
+fn root_layers(
+    inequalities: &[Inequality],
+    items: &[VertexItem],
+    root: &VertexItem,
+) -> Result<(Vec<Vec<Integer>>, Vec<Option<usize>>)> {
+    let d = root.vertex.num.len();
+    let mut sep_vectors = Vec::with_capacity(d);
+    let mut layer = vec![None; root.incident.len()];
+    let mut previous = vec![Integer::new(); d];
+    let mut previous_values = vec![Integer::new(); root.incident.len()];
+
+    for (j, &w) in root.flag.1.iter().rev().enumerate() {
+        let witness = &items[w].vertex;
+        let mut h: Vec<Integer> = root
+            .vertex
+            .num
+            .iter()
+            .zip(&witness.num)
+            .map(|(v_num, w_num)| (v_num * &witness.den).complete() - w_num * &root.vertex.den)
+            .collect();
+        make_primitive(&mut h);
+
+        // f_j = h - scale * previous must be nonpositive on all earlier
+        // layers. On their common zero face f_j agrees with h.
+        let mut scale = Integer::new();
+        for (i, &row) in root.incident.iter().enumerate() {
+            let value = dot_integer(&inequalities[row].a, &h);
+            if value < 0 {
+                bail!("root flag witness {w} violates incident inequality {row}");
+            }
+            if previous_values[i] > 0 {
+                scale = scale.max((&value).div_ceil(&previous_values[i]).complete());
+            } else if value > 0 {
+                layer[i] = Some(j);
+            }
+            previous_values[i] += value;
+        }
+
+        let mut f = h.clone();
+        for k in 0..d {
+            f[k] -= &scale * &previous[k];
+            previous[k] += &h[k];
+        }
+        make_primitive(&mut f);
+        sep_vectors.push(f);
+    }
+    Ok((sep_vectors, layer))
+}
+
+pub fn root_certificate(
+    inequalities: &[Inequality],
+    items: &[VertexItem],
+    graph: &SimplexGraph,
+    k0: usize,
+) -> Result<Root> {
+    let item = items.get(k0).context("root vertex index out of bounds")?;
+    let (sep_vectors, layers) = root_layers(inequalities, items, item)?;
+    let d = sep_vectors.len();
+    let mut selected = None;
+    let mut sep_indices = Vec::new();
+    let mut positions = vec![None; d];
+
+    // A maximal simplex hitting every layer induces a maximal simplex on
+    // each face of the flag. It is unique: at each step its boundary ridge
+    // has exactly one incident maximal simplex in the next face.
+    for (id, facet) in graph.lbl.iter().enumerate().filter(|(_, f)| f.owner == k0) {
+        positions.fill(None);
+        for (pos, row) in facet.simplex.iter().enumerate() {
+            let i = item
+                .incident
+                .binary_search(row)
+                .map_err(|_| anyhow!("simplex {id} contains nonincident inequality {row}"))?;
+            if let Some(j) = layers[i] {
+                positions[j] = Some(pos);
+            }
+        }
+        if let Some(j) = positions.iter().position(Option::is_none) {
+            sep_indices.push(j);
+        } else {
+            if selected.is_some() {
+                bail!("multiple simplices of vertex {k0} meet all root flag layers");
+            }
+            selected = Some((id, positions.iter().flatten().copied().collect()));
+        }
+    }
+    let (root_index, perm) = selected
+        .with_context(|| format!("no simplex of vertex {k0} meets all root flag layers"))?;
+    // f_j is positive exactly on layer j. The incident rows are already
+    // sorted by global inequality index.
+    let sep_normal_sets = (0..d)
+        .map(|j| {
+            item.incident
                 .iter()
-                .map(|f_j| dot_integer(&a_int[row_id], f_j))
+                .zip(&layers)
+                .filter_map(|(&row, &layer)| (layer != Some(j)).then_some(row))
                 .collect()
         })
-        .collect()
-}
-
-fn combinations_until<T, F>(n: usize, k: usize, f: &mut F) -> Option<T>
-where
-    F: FnMut(&[usize]) -> Option<T>,
-{
-    fn rec<T, F>(n: usize, k: usize, start: usize, cur: &mut Vec<usize>, f: &mut F) -> Option<T>
-    where
-        F: FnMut(&[usize]) -> Option<T>,
-    {
-        if cur.len() == k {
-            return f(cur);
-        }
-
-        let need = k - cur.len();
-        for x in start..=n - need {
-            cur.push(x);
-            if let Some(ans) = rec(n, k, x + 1, cur, f) {
-                return Some(ans);
-            }
-            cur.pop();
-        }
-        None
-    }
-
-    if k > n {
-        return None;
-    }
-    let mut cur = Vec::with_capacity(k);
-    rec(n, k, 0, &mut cur, f)
-}
-
-fn solve_square_q(a: &[Vec<Q>], b: &[Q]) -> Option<Vec<Q>> {
-    let inv = invert_matrix(a).ok()?;
-    let n = b.len();
-    let mut x = vec![Q::new(); n];
-
-    for i in 0..n {
-        for j in 0..n {
-            let term: Q = (&inv[i][j] * &b[j]).complete();
-            x[i] += &term;
-        }
-    }
-
-    Some(x)
-}
-
-fn q_dot_integer_row(row: &[Integer], x: &[Q], support: &[usize]) -> Q {
-    let mut result = Q::new();
-    for (&j, xj) in support.iter().zip(x) {
-        result += q_from_integer(&row[j]) * xj;
-    }
-    result
-}
-
-fn sparse_nonnegative_certificate_for_simplex(
-    m_matrix: &[Vec<Integer>],
-    incident: &[usize],
-    simplex: &[usize],
-    d: usize,
-) -> Result<Vec<(usize, Integer)>> {
-    let local_rows = simplex
-        .iter()
-        .map(|&row| {
-            incident.binary_search(&row).map_err(|_| {
-                anyhow!("same-owner simplex row {row} is not contained in the owner's incident set")
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let constraint_rows = local_rows
-        .iter()
-        .map(|&p| m_matrix[p].clone())
-        .collect::<Vec<_>>();
-
-    for support_size in 1..=d {
-        if let Some(answer) = combinations_until(d, support_size, &mut |support| {
-            let active_size = support_size - 1;
-            combinations_until(constraint_rows.len(), active_size, &mut |active| {
-                let mut eqs = Vec::<Vec<Q>>::with_capacity(support_size);
-                eqs.push(vec![Q::from(1); support_size]);
-                for &row_idx in active {
-                    eqs.push(
-                        support
-                            .iter()
-                            .map(|&j| q_from_integer(&constraint_rows[row_idx][j]))
-                            .collect(),
-                    );
-                }
-
-                let mut rhs = vec![Q::new(); support_size];
-                rhs[0] = Q::from(1);
-
-                let x = solve_square_q(&eqs, &rhs)?;
-
-                if x.iter().any(|v| v < &0) {
-                    return None;
-                }
-
-                if x.iter().all(|v| v == &0) {
-                    return None;
-                }
-
-                if constraint_rows
-                    .iter()
-                    .any(|row| q_dot_integer_row(row, &x, support) > 0)
-                {
-                    return None;
-                }
-
-                let coeffs = clear_q_vec_to_integers(&x);
-                let sparse = support
-                    .iter()
-                    .zip(coeffs.iter())
-                    .filter(|(_, c)| *c != &0)
-                    .map(|(&j, c)| (j, c.clone()))
-                    .collect::<Vec<_>>();
-
-                if sparse.is_empty() {
-                    None
-                } else {
-                    Some(sparse)
-                }
-            })
-        }) {
-            return Ok(answer);
-        }
-    }
-
-    bail!(
-        "could not find a nonnegative sparse root certificate vector for same-owner simplex {:?}",
-        simplex
-    )
-}
-
-pub fn root_certificate(h: &HRep, items: &[VertexItem], graph: &SimplexGraph, k0: usize) -> Result<Root> {
-    let item = items
-        .get(k0)
-        .ok_or_else(|| anyhow!("invalid k0={k0}; only {} items", items.len()))?;
-
-    let simplex_id = graph
-        .lbl
-        .iter()
-        .position(|label| label.owner == k0)
-        .ok_or_else(|| anyhow!("root vertex item k0={k0} owns no simplex"))?;
-
-    let root_label = &graph.lbl[simplex_id];
-    let rows = &root_label.simplex;
-
-    if !sorted_subset(rows, &item.incident) {
-        bail!("root simplex {:?} is not contained in I(k0)={:?}", rows, item.incident);
-    }
-
-    if rows.len() != h.d {
-        bail!("root simplex has {} rows, expected d={}", rows.len(), h.d);
-    }
-
-    let a_int = integer_inequality_coefficients(h)?;
-    let basis = root_integer_basis_vectors(&a_int, rows, h.d)?;
-    let m_matrix = build_root_m_matrix(&a_int, &item.incident, &basis);
-
-    for (root_pos, &row) in rows.iter().enumerate() {
-        let local_pos = item.incident.binary_search(&row).map_err(|_| {
-            anyhow!("root row {row} is not contained in I(k0)={:?}", item.incident)
-        })?;
-
-        for j in 0..h.d {
-            let val = &m_matrix[local_pos][j];
-            if j == root_pos {
-                if val <= &0 {
-                    bail!(
-                        "root diagonal condition failed for row {row}, column {j}: expected > 0, got {val}"
-                    );
-                }
-            } else if val != &0 {
-                bail!(
-                    "root off-diagonal condition failed for row {row}, column {j}: expected 0, got {val}"
-                );
-            }
-        }
-    }
-
-    let mut q_vectors = Vec::new();
-    for (label_id, label) in graph.lbl.iter().enumerate() {
-        if label.owner != k0 || label_id == simplex_id {
-            continue;
-        }
-
-        let q = sparse_nonnegative_certificate_for_simplex(
-            &m_matrix,
-            &item.incident,
-            &label.simplex,
-            h.d,
-        )
-        .with_context(|| {
-            format!(
-                "failed to build sparse root Q-vector for same-owner simplex graph node {label_id} with simplex {:?}",
-                label.simplex
-            )
-        })?;
-        q_vectors.push(q);
-    }
-
-    let mut inverse_incident_map = vec![h.a.len(); h.a.len()];
-    for (local_pos, &row_id) in item.incident.iter().enumerate() {
-        if row_id >= h.a.len() {
-            bail!(
-                "root owner incident row {row_id} out of range 0..{}",
-                h.a.len()
-            );
-        }
-        inverse_incident_map[row_id] = local_pos;
-    }
-
+        .collect();
     Ok(Root {
-        simplex_id,
-        inverse_incident_map,
-        basis_vectors: basis,
-        m_matrix,
-        q_vectors,
-    })
-}
-
-
-
-fn vertex_coords_to_q(vertex: &VertexCoords, d: usize) -> Result<Vec<Q>> {
-    if vertex.num.len() != d {
-        bail!(
-            "vertex has {} coordinates, expected dimension {d}",
-            vertex.num.len()
-        );
-    }
-    if vertex.den <= 0 {
-        bail!("vertex denominator must be positive, got {}", vertex.den);
-    }
-    vertex
-        .num
-        .iter()
-        .map(|num| Ok(Q::from((num.clone(), vertex.den.clone()))))
-        .collect()
-}
-
-fn pivot_columns_by_row_echelon(matrix: &mut [Vec<Q>]) -> Vec<usize> {
-    if matrix.is_empty() {
-        return Vec::new();
-    }
-
-    let nrows = matrix.len();
-    let ncols = matrix[0].len();
-    let mut pivot_row = 0usize;
-    let mut pivot_columns = Vec::with_capacity(nrows);
-
-    for col in 0..ncols {
-        if pivot_row == nrows {
-            break;
-        }
-
-        let Some(pivot) = (pivot_row..nrows).find(|&r| matrix[r][col] != 0) else {
-            continue;
-        };
-
-        matrix.swap(pivot_row, pivot);
-        let pivot_value = matrix[pivot_row][col].clone();
-
-        // It is enough to eliminate below the pivot.  We do not normalize the
-        // pivot row, which avoids many rational divisions and gcd reductions.
-        for r in (pivot_row + 1)..nrows {
-            if matrix[r][col] == 0 {
-                continue;
-            }
-
-            let factor = matrix[r][col].clone() / pivot_value.clone();
-            matrix[r][col] = Q::new();
-            for c in (col + 1)..ncols {
-                let correction = factor.clone() * matrix[pivot_row][c].clone();
-                matrix[r][c] -= correction;
-            }
-        }
-
-        pivot_columns.push(col);
-        pivot_row += 1;
-    }
-
-    pivot_columns
-}
-
-pub fn build_full_dim_certificate(
-    items: &[VertexItem],
-    neighbors: &[Vec<usize>],
-    root_owner: usize,
-    d: usize,
-) -> Result<FullDimCertificate> {
-    let root_item = items.get(root_owner).ok_or_else(|| {
-        anyhow!(
-            "root owner {root_owner} is out of bounds for {} items",
-            items.len()
-        )
-    })?;
-    let root_neighbors = neighbors.get(root_owner).ok_or_else(|| {
-        anyhow!(
-            "missing geometric-neighbor list for root owner {root_owner}"
-        )
-    })?;
-
-    if root_neighbors.len() < d {
-        bail!(
-            "root vertex {root_owner} has only {} geometric neighbors, fewer than dimension {d}",
-            root_neighbors.len()
-        );
-    }
-
-    let x0 = vertex_coords_to_q(&root_item.vertex, d)?;
-
-    // Build once the d x deg(v*) rational matrix whose columns are w - v*.
-    let mut edge_matrix = vec![vec![Q::new(); root_neighbors.len()]; d];
-    for (col, &neighbor) in root_neighbors.iter().enumerate() {
-        let w_item = items.get(neighbor).ok_or_else(|| {
-            anyhow!(
-                "neighbors[{root_owner}] contains item {neighbor}, but there are only {} items",
-                items.len()
-            )
-        })?;
-        let w = vertex_coords_to_q(&w_item.vertex, d)?;
-        for row in 0..d {
-            edge_matrix[row][col] = w[row].clone() - x0[row].clone();
-        }
-    }
-
-    // A single row-echelon decomposition gives pivot columns of the original
-    // matrix, hence d linearly independent neighbor directions.
-    let pivot_columns = pivot_columns_by_row_echelon(&mut edge_matrix);
-    if pivot_columns.len() < d {
-        bail!(
-            "neighbor directions at root vertex {root_owner} have rank {}, expected {d}",
-            pivot_columns.len()
-        );
-    }
-
-    let selected_neighbors = pivot_columns
-        .into_iter()
-        .take(d)
-        .map(|col| root_neighbors[col])
-        .collect::<Vec<_>>();
-
-    // Convert only the selected d neighbors to rational coordinates, then
-    // clear denominators once for v* and those neighbors.
-    let selected_points = selected_neighbors
-        .iter()
-        .map(|&neighbor| vertex_coords_to_q(&items[neighbor].vertex, d))
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut q = Integer::from(1);
-    for coord in &x0 {
-        q = q.lcm_ref(coord.denom()).complete();
-    }
-    for x in &selected_points {
-        for coord in x {
-            q = q.lcm_ref(coord.denom()).complete();
-        }
-    }
-    if q <= 0 {
-        bail!("internal error: common denominator for full-dimensionality certificate is {q}");
-    }
-
-    let p = x0
-        .iter()
-        .map(|x| {
-            let mut value = x.numer().clone();
-            value *= (&q / x.denom()).complete();
-            value
-        })
-        .collect::<Vec<_>>();
-
-    // Store R by columns: r[j] is the integer direction numerator
-    // q (w^j - v*).
-    let mut r = vec![vec![Integer::new(); d]; d];
-    for j in 0..d {
-        for k in 0..d {
-            let mut w_num = selected_points[j][k].numer().clone();
-            w_num *= (&q / selected_points[j][k].denom()).complete();
-            r[j][k] = w_num - &p[k];
-        }
-    }
-
-    // Convert the column representation to the usual row representation only
-    // for the exact inversion. The matrix entry R_{k,j} is r[j][k].
-    let r_q = (0..d)
-        .map(|k| {
-            (0..d)
-                .map(|j| Q::from(r[j][k].clone()))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let inv = invert_matrix(&r_q).context(
-        "pivot columns unexpectedly produced a singular integer direction matrix",
-    )?;
-
-    let mut scale = Integer::from(1);
-    for row in &inv {
-        for x in row {
-            scale = scale.lcm_ref(x.denom()).complete();
-        }
-    }
-    if scale <= 0 {
-        bail!("internal error: inverse-matrix denominator scale is {scale}");
-    }
-
-    let u = inv
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|x| {
-                    let mut value = x.numer().clone();
-                    value *= (&scale / x.denom()).complete();
-                    value
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-
-    Ok(FullDimCertificate {
-        denominator: q,
-        point: p,
-        directions: r,
-        left_inverse: u,
+        root_index,
+        perm,
+        sep_vectors,
+        sep_normal_sets,
+        sep_indices,
     })
 }
 
@@ -1528,6 +1157,58 @@ V#2 R#0 B#2 h=1 facets  3 4 I#2 det= 1
             },
             flag: (Vec::new(), Vec::new()),
         }
+    }
+
+    #[test]
+    fn root_certificate_orders_rays_and_separates_a_sibling_on_the_boundary() {
+        // The ray (1,1) subdivides the normal cone at (0,0). The two
+        // witnesses are (0,-1/2) and (-1/3,0), in stored flag order.
+        // Row 0 is inactive, and row 4 is incident but occurs in no simplex.
+        let inequalities = [
+            ([1, 1], 1),
+            ([0, 1], 0),
+            ([1, 0], 0),
+            ([1, 1], 0),
+            ([2, 1], 0),
+        ]
+        .map(|(a, b)| Inequality {
+            a: a.map(Integer::from).to_vec(),
+            b: Integer::from(b),
+        });
+        let mut items = vec![
+            test_item(vec![1, 2, 3, 4], 0, 0),
+            test_item(vec![2], 0, -1),
+            test_item(vec![1], -1, 0),
+        ];
+        items[0].flag = (vec![0, 1], vec![1, 2]);
+        items[1].vertex.den = Integer::from(2);
+        items[2].vertex.den = Integer::from(3);
+        let graph = SimplexGraph {
+            g: Vec::new(),
+            lbl: vec![
+                GraphLabel {
+                    simplex: vec![2, 3],
+                    owner: 0,
+                },
+                GraphLabel {
+                    simplex: vec![1, 3],
+                    owner: 0,
+                },
+            ],
+        };
+
+        let root = root_certificate(&inequalities, &items, &graph, 0).unwrap();
+        assert_eq!(root.root_index, 1);
+        assert_eq!(root.perm, vec![1, 0]);
+        assert_eq!(root.sep_normal_sets, vec![vec![1], vec![2, 3, 4]]);
+        assert_eq!(root.sep_indices, vec![1]);
+        assert_eq!(
+            root.sep_vectors,
+            vec![
+                vec![Integer::from(1), Integer::from(0)],
+                vec![Integer::from(-1), Integer::from(1)],
+            ]
+        );
     }
 
     #[test]

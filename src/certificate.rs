@@ -11,7 +11,6 @@ pub struct Certificate {
     pub graph: SimplexGraph,
     pub neighbors: Vec<Vec<usize>>,
     pub geom_edge_lifts: Vec<Vec<(usize, usize)>>,
-    pub full_dim: FullDimCertificate,
     pub root: Root,
 }
 
@@ -63,35 +62,19 @@ pub struct SimplexGraph {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FullDimCertificate {
-    #[serde(with = "decimal")]
-    pub denominator: Integer,
-
-    #[serde(with = "decimal_vec")]
-    pub point: Vec<Integer>,
-
-    /// Columns of the integer direction matrix.
-    #[serde(with = "decimal_matrix")]
-    pub directions: Vec<Vec<Integer>>,
-
-    /// Rows of an integer left inverse up to a nonzero diagonal scaling.
-    #[serde(with = "decimal_matrix")]
-    pub left_inverse: Vec<Vec<Integer>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Root {
-    pub simplex_id: usize,
-    pub inverse_incident_map: Vec<usize>,
-
+    /// Index of the distinguished facet in the facet table.
+    pub root_index: usize,
+    /// Position of i*_j in the sorted simplex label, for each j.
+    pub perm: Vec<usize>,
+    /// The d integer hyperplane normals f_j, one vector per entry.
     #[serde(with = "decimal_matrix")]
-    pub basis_vectors: Vec<Vec<Integer>>,
-
-    #[serde(with = "decimal_matrix")]
-    pub m_matrix: Vec<Vec<Integer>>,
-
-    #[serde(with = "sparse_decimal_vectors")]
-    pub q_vectors: Vec<Vec<(usize, Integer)>>,
+    pub sep_vectors: Vec<Vec<Integer>>,
+    /// For each f_j, sorted global indices of inequalities active at the root
+    /// whose normals have nonpositive scalar product with f_j.
+    pub sep_normal_sets: Vec<Vec<usize>>,
+    /// One zero-based j per other simplex of this owner, in graph-label order.
+    pub sep_indices: Vec<usize>,
 }
 
 fn parse_decimal<E: serde::de::Error>(value: &str) -> std::result::Result<Integer, E> {
@@ -171,44 +154,6 @@ mod decimal_matrix {
             .map(|row| {
                 row.into_iter()
                     .map(|value| parse_decimal(&value))
-                    .collect::<std::result::Result<Vec<_>, D::Error>>()
-            })
-            .collect()
-    }
-}
-
-mod sparse_decimal_vectors {
-    use super::*;
-
-    pub fn serialize<S>(
-        values: &[Vec<(usize, Integer)>],
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        values
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|(index, value)| (*index, value.to_string()))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>()
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D>(
-        deserializer: D,
-    ) -> std::result::Result<Vec<Vec<(usize, Integer)>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Vec::<Vec<(usize, String)>>::deserialize(deserializer)?
-            .into_iter()
-            .map(|row| {
-                row.into_iter()
-                    .map(|(index, value)| Ok((index, parse_decimal::<D::Error>(&value)?)))
                     .collect::<std::result::Result<Vec<_>, D::Error>>()
             })
             .collect()

@@ -57,61 +57,66 @@ The binary certificate is intended to be loaded from Coq with `coq-binreader`.
 
 ## JSON certificate format
 
-A certificate has the following shape:
+This excerpt from the certificate for `cross3` with `--k0 0` shows the first
+vertex and the root.
 
 ```json
 {
   "items": [
     {
-      "vertex": ["0", "0", "0", "1"],
-      "incident": [8, 9, 10, 11, 12, 13, 14, 15],
-      "simplices": [[3, 5, 6, 7]]
+      "incident": [0, 1, 2, 3],
+      "vertex": {"num": ["1", "0", "0"], "den": "1"},
+      "flag": [[2, 3, 0], [1, 2, 4]]
     }
   ],
   "root": {
-    "k0": 0,
-    "rows": [8, 9, 10, 11],
-    "inverse_rows": [["1", "0", "0", "0"]],
-    "same_label_separators": []
+    "root_index": 3,
+    "perm": [0, 2, 1],
+    "sep_vectors": [["1", "1", "0"], ["0", "-1", "-1"], ["-1", "-2", "1"]],
+    "sep_normal_sets": [[2, 3], [0, 1, 2], [0, 1, 3]],
+    "sep_indices": [1]
   }
 }
 ```
 
-Each simplex is expressed using local indices into the corresponding
-`incident` list.
+Here `graph.lbl[3].simplex` is `[1, 2, 3]`, so `perm` gives the ordered
+inequalities `[1, 3, 2]`. The other simplex at this vertex uses the second
+vector (`sep_indices[0] = 1`, with zero-based indices).
+`sep_normal_sets[j]` lists the global indices of the inequalities active at
+the root whose normals have nonpositive dot product with `sep_vectors[j]`,
+in increasing order. For example, with `--k0 1` the active indices are
+`[0, 1, 4, 5]` and `sep_normal_sets[1]` is `[0, 1, 4]`.
 
 ## Binary certificate format
 
 The binary certificate stores the same data as the JSON certificate, encoded
-for `coq-binreader`.
-
-The schema is:
+for `coq-binreader`. Products in the schema associate to the right.
 
 ```text
-certificate := items * roots
+certificate := n_inequalities * dimension * inequalities * items * graph * geom * root
 
-items := array item
+n_inequalities, dimension := Int63
+inequalities := array (array BigZ * BigZ)
+items        := array (incident * vertex * flag)
+incident     := array Int63
+vertex       := array BigZ * BigN
+flag         := array Int63 * array Int63
 
-item :=
-  vertex * (incident * simplices)
+graph        := adjacency * labels
+adjacency    := array (array Int63)
+labels       := array (simplex * owner)
+simplex      := array Int63
+owner        := Int63
 
-vertex := array BigQ
-incident := array Int63
-simplices := array (array Int63)
+geom := neighbors * geom_edge_sources * geom_edge_local_targets
+neighbors, geom_edge_sources, geom_edge_local_targets := array (array Int63)
 
-roots := array root
-```
-
-The `roots` array has length `0` if there is no root and length `1` otherwise.
-
-```text
-root :=
-  k0 * (rows * (inverse_rows * same_label_separators))
-
-k0 := Int63
-rows := array Int63
-inverse_rows := array (array BigQ)
-same_label_separators := array Int63
+root            := root_index * (perm * (sep_vectors * (sep_normal_sets * sep_indices)))
+root_index      := Int63
+perm            := array Int63
+sep_vectors     := array (array BigZ)
+sep_normal_sets := array (array Int63)   # global inequality indices, zero-based
+sep_indices     := array Int63
 ```
 
 ## Notes
