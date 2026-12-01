@@ -28,63 +28,6 @@ pub fn parse_q(s: &str) -> Result<Q> {
     Ok(Q::from((n, d)))
 }
 
-pub fn invert_matrix(a: &[Vec<Q>]) -> Result<Vec<Vec<Q>>> {
-    let n = a.len();
-
-    if n == 0 {
-        bail!("cannot invert empty matrix");
-    }
-
-    if a.iter().any(|row| row.len() != n) {
-        bail!("matrix is not square");
-    }
-
-    let mut aug = vec![vec![Q::new(); 2 * n]; n];
-
-    for i in 0..n {
-        for j in 0..n {
-            aug[i][j] = a[i][j].clone();
-        }
-        aug[i][n + i] = Q::from(1);
-    }
-
-    for col in 0..n {
-        let pivot = (col..n).find(|&r| aug[r][col] != 0);
-
-        let Some(pivot) = pivot else {
-            bail!("matrix is singular");
-        };
-
-        if pivot != col {
-            aug.swap(pivot, col);
-        }
-
-        let pivot_val = aug[col][col].clone();
-
-        for j in 0..2 * n {
-            aug[col][j] /= &pivot_val;
-        }
-
-        for r in 0..n {
-            if r == col || aug[r][col] == 0 {
-                continue;
-            }
-
-            let factor = aug[r][col].clone();
-
-            for j in 0..2 * n {
-                let sub = factor.clone() * aug[col][j].clone();
-                aug[r][j] -= sub;
-            }
-        }
-    }
-
-    Ok(aug
-        .into_iter()
-        .map(|row| row[n..].to_vec())
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,18 +40,5 @@ mod tests {
         );
         assert_eq!(parse_q("10/5").unwrap(), Q::from(2));
         assert!(parse_q("1/0").is_err());
-    }
-
-    #[test]
-    fn matrix_inverse_is_exact() {
-        let a = vec![
-            vec![Q::from(2), Q::from(1)],
-            vec![Q::from(1), Q::from(1)],
-        ];
-        let expected = vec![
-            vec![Q::from(1), Q::from(-1)],
-            vec![Q::from(-1), Q::from(2)],
-        ];
-        assert_eq!(invert_matrix(&a).unwrap(), expected);
     }
 }

@@ -3,7 +3,7 @@ use rug::{Complete, Integer};
 use std::io::Write;
 
 use crate::certificate::{
-    Certificate, FullDimCertificate, GraphLabel, Inequality, Root, SimplexGraph, VertexCoords,
+    Certificate, GraphLabel, Inequality, Root, SimplexGraph, VertexCoords,
     VertexItem,
 };
 
@@ -151,33 +151,15 @@ fn graph_descr() -> Descr {
     pair(array(array(Descr::Int63)), array(graph_label_descr()))
 }
 
-fn sparse_entry_descr() -> Descr {
-    // sparse_entry := coordinate * coefficient
-    pair(Descr::Int63, Descr::BigZ)
-}
-
-fn sparse_vector_descr() -> Descr {
-    // sparse_vector := array sparse_entry
-    array(sparse_entry_descr())
-}
-
-fn full_dim_descr() -> Descr {
-    // full_dim := (point * denominator) * (direction_columns * left_inverse)
-    pair(
-        pair(array(Descr::BigZ), Descr::BigN),
-        pair(array(array(Descr::BigZ)), array(array(Descr::BigZ))),
-    )
-}
-
 fn root_descr() -> Descr {
-    // root := simplex_id * (inverse_incident_map * (basis_vectors * (m_matrix * q_vectors)))
+    // root_index * (perm * (sep_vectors * (sep_normal_sets * sep_indices)))
     pair(
         Descr::Int63,
         pair(
             array(Descr::Int63),
             pair(
                 array(array(Descr::BigZ)),
-                pair(array(array(Descr::BigZ)), array(sparse_vector_descr())),
+                pair(array(array(Descr::Int63)), array(Descr::Int63)),
             ),
         ),
     )
@@ -195,8 +177,7 @@ fn certificate_descr() -> Descr {
     //    (inequalities *
     //     (items *
     //      (graph *
-    //       (geom *
-    //        (full_dim * root))))))
+    //       (geom * root)))))
     let int_matrix = || array(array(Descr::Int63));
     let geom_descr = pair(int_matrix(), pair(int_matrix(), int_matrix()));
 
@@ -210,7 +191,7 @@ fn certificate_descr() -> Descr {
                     array(item_descr()),
                     pair(
                         graph_descr(),
-                        pair(geom_descr, pair(full_dim_descr(), root_descr())),
+                        pair(geom_descr, root_descr()),
                     ),
                 ),
             ),
@@ -284,17 +265,6 @@ fn write_graph<W: Write>(w: &mut W, graph: &SimplexGraph) -> Result<()> {
     })?;
 
     Ok(())
-}
-
-fn write_sparse_entry<W: Write>(w: &mut W, entry: &(usize, Integer)) -> Result<()> {
-    write_int63_usize(w, entry.0)?;
-    write_bigz(w, &entry.1)?;
-    Ok(())
-}
-
-fn write_sparse_vector<W: Write>(w: &mut W, sparse: &[(usize, Integer)]) -> Result<()> {
-    let entry_d = sparse_entry_descr();
-    write_array(w, &entry_d, sparse, |w, entry| write_sparse_entry(w, entry))
 }
 
 fn split_geom_edge_lifts(cert: &Certificate) -> Result<(Vec<Vec<usize>>, Vec<Vec<usize>>)> {
@@ -378,27 +348,12 @@ fn split_geom_edge_lifts(cert: &Certificate) -> Result<(Vec<Vec<usize>>, Vec<Vec
     Ok((sources, local_targets))
 }
 
-fn write_full_dim<W: Write>(w: &mut W, full_dim: &FullDimCertificate) -> Result<()> {
-    // full_dim := (point * denominator) * (direction_columns * left_inverse)
-    write_bigz_array(w, &full_dim.point)?;
-    write_positive_bign(w, &full_dim.denominator)?;
-    write_bigz_matrix(w, &full_dim.directions)?;
-    write_bigz_matrix(w, &full_dim.left_inverse)?;
-    Ok(())
-}
-
 fn write_root<W: Write>(w: &mut W, root: &Root) -> Result<()> {
-    // root := simplex_id * (inverse_incident_map * (basis_vectors * (m_matrix * q_vectors)))
-    write_int63_usize(w, root.simplex_id)?;
-    write_usize_array(w, &root.inverse_incident_map)?;
-    write_bigz_matrix(w, &root.basis_vectors)?;
-    write_bigz_matrix(w, &root.m_matrix)?;
-
-    let sparse_d = sparse_vector_descr();
-    write_array(w, &sparse_d, &root.q_vectors, |w, sparse| {
-        write_sparse_vector(w, sparse)
-    })?;
-    Ok(())
+    write_int63_usize(w, root.root_index)?;
+    write_usize_array(w, &root.perm)?;
+    write_bigz_matrix(w, &root.sep_vectors)?;
+    write_usize_matrix(w, &root.sep_normal_sets)?;
+    write_usize_array(w, &root.sep_indices)
 }
 
 fn write_certificate_value<W: Write>(w: &mut W, cert: &Certificate) -> Result<()> {
@@ -421,7 +376,6 @@ fn write_certificate_value<W: Write>(w: &mut W, cert: &Certificate) -> Result<()
     write_usize_matrix(w, &geom_edge_sources)?;
     write_usize_matrix(w, &geom_edge_local_targets)?;
 
-    write_full_dim(w, &cert.full_dim)?;
     write_root(w, &cert.root)?;
 
     Ok(())

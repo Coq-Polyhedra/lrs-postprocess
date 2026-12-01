@@ -10,7 +10,7 @@ mod postprocess;
 use binencode::{write_certificate_bin, write_distance_certificate_bin};
 use certificate::{certificate_to_string, Certificate};
 use postprocess::{
-    build_distance_certificate, build_full_dim_certificate, build_item_neighbors_and_lifts,
+    build_distance_certificate, build_item_neighbors_and_lifts,
     build_simplex_graph, build_vertex_flags, certificate_inequalities,
     choose_default_k0, parse_lrs_ext_items, parse_lrs_hrep, root_certificate,
 };
@@ -233,15 +233,6 @@ fn run_postprocess(args: PostprocessArgs) -> Result<()> {
     );
 
     let start = Instant::now();
-    let root = root_certificate(&h, &items, &graph, k0)
-        .context("failed to build root certificate")?;
-    let root_elapsed = start.elapsed();
-    eprintln!(
-        "Certificate: build root certificate: {:.6} s",
-        root_elapsed.as_secs_f64()
-    );
-
-    let start = Instant::now();
     let inequalities = certificate_inequalities(&h)?;
     let inequalities_elapsed = start.elapsed();
     eprintln!(
@@ -271,23 +262,13 @@ fn run_postprocess(args: PostprocessArgs) -> Result<()> {
     );
 
     let start = Instant::now();
-    let root_owner = graph
-        .lbl
-        .get(root.simplex_id)
-        .ok_or_else(|| {
-            anyhow!(
-                "root simplex id {} is out of bounds",
-                root.simplex_id
-            )
-        })?
-        .owner;
-    let full_dim = build_full_dim_certificate(&items, &neighbors, root_owner, h.d)?;
-    let full_dim_elapsed = start.elapsed();
+    let root = root_certificate(&inequalities, &items, &graph, k0)
+        .context("failed to build root certificate")?;
+    let root_elapsed = start.elapsed();
     eprintln!(
-        "Certificate: build full-dimensionality certificate: {:.6} s",
-        full_dim_elapsed.as_secs_f64()
+        "Certificate: build root certificate: {:.6} s",
+        root_elapsed.as_secs_f64()
     );
-
 
     let start = Instant::now();
     let cert = Certificate {
@@ -298,7 +279,6 @@ fn run_postprocess(args: PostprocessArgs) -> Result<()> {
         graph,
         neighbors,
         geom_edge_lifts,
-        full_dim,
         root,
     };
     let assemble_elapsed = start.elapsed();
